@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"billing-service/internal/model"
+	"billing-service/internal/observability"
 	"billing-service/internal/service"
 )
 
@@ -41,6 +42,7 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("/v1/jobs/collect-and-rate", h.collectAndRate)
 	mux.HandleFunc("/v1/jobs/reconcile", h.reconcile)
 	mux.HandleFunc("/v1/ingest/snapshots", h.ingestSnapshot)
+	mux.Handle("/internal/debug/tracing", observability.DebugTracingHandler("web-saas-billing", h.token))
 	return mux
 }
 

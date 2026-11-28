@@ -72,8 +72,10 @@ func ConfigureTracing(ctx context.Context, defaultService string) (func(context.
 	case ProviderOTel:
 		shutdown, err := Configure(ctx, defaultService)
 		if err != nil {
+			recordConfiguredTracingState(ProviderNone, defaultService)
 			return nil, ProviderNone, err
 		}
+		recordConfiguredTracingState(ProviderOTel, defaultService)
 		return shutdown, ProviderOTel, nil
 	case ProviderDDTrace:
 		opts := []tracer.StartOption{
@@ -92,48 +94,87 @@ func ConfigureTracing(ctx context.Context, defaultService string) (func(context.
 			opts = append(opts, tracer.WithServiceVersion(version))
 		}
 		if err := tracer.Start(opts...); err != nil {
+			recordConfiguredTracingState(ProviderNone, defaultService)
 			return nil, ProviderNone, err
 		}
+		recordConfiguredTracingState(ProviderDDTrace, DDTraceServiceName(defaultService))
 		return func(context.Context) error {
 			tracer.Stop()
+			ddTracerStarted.Store(false)
+			recordConfiguredTracingState(ProviderNone, defaultService)
 			return nil
 		}, ProviderDDTrace, nil
 	default:
+		recordConfiguredTracingState(ProviderNone, DDTraceServiceName(defaultService))
 		return func(context.Context) error { return nil }, ProviderNone, nil
 	}
 }
 
-// WrapHTTPHandler instruments next with OTel or DDTrace according to provider.
+// WrapHTTPHandler instruments next with OTel or DDTrace gated by live tracing toggle (Option C).
 func WrapHTTPHandler(provider, defaultService, operation string, next http.Handler) http.Handler {
-	switch provider {
+	otelH := otelhttp.NewHandler(next, operation)
+	ddH := httptrace.WrapHandler(next, DDTraceServiceName(defaultService), operation)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !IsTracingEnabled() {
+			next.ServeHTTP(w, r)
+			return
+		}
+		runtimeTracingMu.Lock()
+		active := runtimeActiveProvider
+		runtimeTracingMu.Unlock()
+		if active == ProviderNone {
+			active = provider
+		}
+		switch active {
+		case ProviderOTel:
+			otelH.ServeHTTP(w, r)
+		case ProviderDDTrace:
+			ddH.ServeHTTP(w, r)
+		default:
+			next.ServeHTTP(w, r)
+		}
+	})
+}
+
+type dynamicBillingTransport struct {
+	base           http.RoundTripper
+	otel           http.RoundTripper
+	defaultService string
+}
+
+func (d *dynamicBillingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !IsTracingEnabled() {
+		return d.base.RoundTrip(req)
+	}
+	runtimeTracingMu.Lock()
+	active := runtimeActiveProvider
+	runtimeTracingMu.Unlock()
+	switch active {
 	case ProviderOTel:
-		return otelhttp.NewHandler(next, operation)
+		return d.otel.RoundTrip(req)
 	case ProviderDDTrace:
-		return httptrace.WrapHandler(next, DDTraceServiceName(defaultService), operation)
+		return httptrace.WrapRoundTripper(d.base, httptrace.WithService(DDTraceServiceName(d.defaultService))).RoundTrip(req)
 	default:
-		return next
+		return d.base.RoundTrip(req)
 	}
 }
 
-// WrapHTTPClient instruments an outbound http.Client with OTel or DDTrace according to active provider.
+// WrapHTTPClient instruments an outbound http.Client dynamically following live tracing state.
 func WrapHTTPClient(client *http.Client, defaultService string) *http.Client {
 	if client == nil {
 		client = &http.Client{}
 	}
-	switch ResolveTracingProvider() {
-	case ProviderOTel:
-		base := client.Transport
-		if base == nil {
-			base = http.DefaultTransport
-		}
-		cloned := *client
-		cloned.Transport = otelhttp.NewTransport(base)
-		return &cloned
-	case ProviderDDTrace:
-		return httptrace.WrapClient(client, httptrace.WithService(DDTraceServiceName(defaultService)))
-	default:
-		return client
+	base := client.Transport
+	if base == nil {
+		base = http.DefaultTransport
 	}
+	cloned := *client
+	cloned.Transport = &dynamicBillingTransport{
+		base:           base,
+		otel:           otelhttp.NewTransport(base),
+		defaultService: defaultService,
+	}
+	return &cloned
 }
 
 // DDTraceSpanAttrs returns trace/span IDs from an active DDTrace span when present.
