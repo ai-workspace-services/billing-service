@@ -5,6 +5,7 @@ package observability
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"log/slog"
 	"net"
 	"net/http"
@@ -107,5 +108,22 @@ func RequestLogger(logger *slog.Logger, next http.Handler) http.Handler {
 		attrs := []any{"method", r.Method, "path", r.URL.Path, "latency", time.Since(start)}
 		attrs = append(attrs, TraceLogAttrs(r.Context())...)
 		logger.InfoContext(r.Context(), "request", attrs...)
+	})
+}
+
+func IsTracingEnabled() bool { return false }
+
+func DebugTracingHandler(defaultService, _ string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"service":        DDTraceServiceName(defaultService),
+			"provider":       ProviderNone,
+			"enabled":        false,
+			"defaultEnabled": false,
+			"compiledOut":    true,
+			"timestamp":      time.Now().UTC().Format(time.RFC3339),
+		})
 	})
 }
