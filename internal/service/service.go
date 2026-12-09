@@ -444,6 +444,15 @@ func (s *Service) processSampleLocked(ctx context.Context, snapshot model.Snapsh
 		SourceRevision: effectivePricing.pricingRuleVersion,
 	}
 
+	var quota *model.QuotaState
+	if ratingStatus != "exempt" {
+		// Reconcile any expired reset before storing this sample, so rollover
+		// does not count the new bucket and then charge it a second time.
+		quota, err = s.repo.GetQuotaState(ctx, sample.UUID)
+		if err != nil {
+			return false, fmt.Errorf("get quota state %s: %w", sample.UUID, err)
+		}
+	}
 	minuteExisted, err := s.repo.UpsertMinuteBucket(ctx, bucket)
 	if err != nil {
 		return false, fmt.Errorf("upsert minute bucket %s: %w", sample.UUID, err)
@@ -461,7 +470,7 @@ func (s *Service) processSampleLocked(ctx context.Context, snapshot model.Snapsh
 		return true, nil
 	}
 
-	if err := s.rateAndPersistQuota(ctx, snapshot, sample, bucket, routingPool, totalBytes, effectivePricing, result); err != nil {
+	if err := s.rateAndPersistQuota(ctx, snapshot, sample, bucket, routingPool, totalBytes, effectivePricing, quota, result); err != nil {
 		return false, err
 	}
 
@@ -491,13 +500,10 @@ func (s *Service) rateAndPersistQuota(
 	routingPool string,
 	totalBytes int64,
 	pricing effectivePricing,
+	quota *model.QuotaState,
 	result *model.JobResult,
 ) error {
 	minuteStart := bucket.BucketStart
-	quota, err := s.repo.GetQuotaState(ctx, sample.UUID)
-	if err != nil {
-		return fmt.Errorf("get quota state %s: %w", sample.UUID, err)
-	}
 	if quota == nil {
 		initialProxyState := "active"
 		if pricing.isPaused {
@@ -572,18 +578,20 @@ func (s *Service) rateAndPersistQuota(
 
 	applyBalanceAndArrears(quota, entry.BalanceAfter, minuteStart, snapshot.CollectedAt)
 	dualBucketPro := s.cfg.DualBucketQuotaEnforce && !pricing.isOneTimeTrial && pricing.includedQuotaBytes > 0 && pricing.highSpeedQuotaBytes > 0
-	switch {
-	case pricing.isPaused:
+	exhausted := quota.RemainingIncludedQuota <= 0 && pricing.includedQuotaBytes > 0 &&
+		(!dualBucketPro || quota.RemainingHighSpeedQuota <= 0)
+	if pricing.isPaused {
 		quota.ProxyAccessState = "paused"
-	case dualBucketPro:
-		if quota.RemainingIncludedQuota <= 0 && quota.RemainingHighSpeedQuota <= 0 {
-			quota.ProxyAccessState = "paused"
+		quota.QuotaExhaustedPause = false
+	} else if exhausted {
+		// A historical pause can represent manual intent. Only attribute a
+		// transition from active to quota exhaustion to this rating event.
+		if quota.ProxyAccessState != "paused" || quota.OperatorPaused {
+			quota.QuotaExhaustedPause = true
 		}
-	case pricing.includedQuotaBytes > 0:
-		if quota.RemainingIncludedQuota <= 0 {
-			quota.ProxyAccessState = "paused"
-		}
+		quota.ProxyAccessState = "paused"
 	}
+
 	if err := s.repo.UpsertQuotaState(ctx, *quota); err != nil {
 		return fmt.Errorf("upsert quota state %s: %w", sample.UUID, err)
 	}
