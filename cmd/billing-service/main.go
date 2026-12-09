@@ -67,7 +67,7 @@ func runBilling(ctx context.Context, cfg config.Config) error {
 		}
 		defer db.Close()
 
-		repo := repository.NewPostgres(db)
+		repo := repository.NewPostgres(db, cfg.DualBucketQuotaEnforce)
 		svc := service.New(
 			cfg,
 			exporter.NewClient(cfg.InternalServiceToken),

@@ -35,7 +35,7 @@ func nativeCheckpointRelations(version, count int, dirty bool) (int, error) {
 		// Accounts' pinned native artifact adds subscription_lifecycle_states
 		// and team_agent_enrollments. Billing's owned table contract is unchanged.
 		return 75, nil
-	case 2026112401:
+	case 2026112401, 2026120901:
 		// Accounts native 2026112401 has 80 business tables; Billing owns one.
 		return 81, nil
 	default:

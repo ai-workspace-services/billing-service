@@ -37,7 +37,13 @@ func TestPostgresAcceptanceWritesAccountingTables(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read bootstrap sql: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, string(bootstrapSQL)); err != nil {
+	if fixture := os.Getenv("TEST_ACCOUNTS_NATIVE_SQL"); fixture != "" {
+		bootstrapSQL, err = os.ReadFile(fixture)
+		if err != nil {
+			t.Fatalf("read Accounts native schema: %v", err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, string(bootstrapSQL)+"\nSET search_path TO public;"); err != nil {
 		t.Fatalf("apply bootstrap sql: %v", err)
 	}
 
@@ -87,7 +93,7 @@ func TestPostgresAcceptanceWritesAccountingTables(t *testing.T) {
 				DownlinkBytesTotal: 50,
 			}},
 		})},
-	}}, repository.NewPostgres(db))
+	}}, repository.NewPostgres(db, false))
 
 	result, err := svc.RunCollectAndRate(ctx, "collect-and-rate")
 	if err != nil {

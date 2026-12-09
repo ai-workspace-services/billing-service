@@ -41,8 +41,8 @@ func (stubDriver) Open(string) (driver.Conn, error) {
 type stubConn struct{ f *stubDBFixture }
 
 func (stubConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("not implemented") }
-func (stubConn) Close() error                       { return nil }
-func (stubConn) Begin() (driver.Tx, error)          { return nil, errors.New("not implemented") }
+func (stubConn) Close() error                        { return nil }
+func (stubConn) Begin() (driver.Tx, error)           { return nil, errors.New("not implemented") }
 
 func (c stubConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	vals := make([]driver.Value, len(args))
@@ -89,7 +89,7 @@ func openStubPostgres(t *testing.T, fixture *stubDBFixture) *Postgres {
 	t.Helper()
 	db := sql.OpenDB(stubConnector{f: fixture})
 	t.Cleanup(func() { _ = db.Close() })
-	return NewPostgres(db)
+	return NewPostgres(db, false)
 }
 
 func TestPostgresUpsertMinuteBucketPersistsRoutingPool(t *testing.T) {
@@ -140,31 +140,31 @@ func TestPostgresQuotaAndProfileDualBucketFields(t *testing.T) {
 			switch {
 			case strings.Contains(query, "FROM account_quota_states") && strings.Contains(query, "WHERE account_uuid = $1"):
 				return []string{
-					"account_uuid", "remaining_included_quota", "remaining_high_speed_quota",
-					"current_balance", "arrears", "arrears_since", "throttle_state",
-					"suspend_state", "proxy_access_state", "last_rated_bucket_at", "effective_at", "period_start", "period_end",
-				}, [][]driver.Value{{
-					"11111111-1111-1111-1111-111111111111", int64(5000), int64(3000),
-					25.5, false, nil, "normal", "active", "active", now, now, now, now.Add(24 * time.Hour),
-				}}, nil
+						"account_uuid", "remaining_included_quota", "remaining_high_speed_quota",
+						"current_balance", "arrears", "arrears_since", "throttle_state",
+						"suspend_state", "proxy_access_state", "last_rated_bucket_at", "effective_at", "period_start", "period_end", "quota_exhausted_pause", "operator_paused",
+					}, [][]driver.Value{{
+						"11111111-1111-1111-1111-111111111111", int64(5000), int64(3000),
+						25.5, false, nil, "normal", "active", "active", now, now, now, now.Add(24 * time.Hour), false, false,
+					}}, nil
 			case strings.Contains(query, "FROM account_quota_states") && strings.Contains(query, "arrears = true"):
 				return []string{
-					"account_uuid", "remaining_included_quota", "remaining_high_speed_quota",
-					"current_balance", "arrears", "arrears_since", "throttle_state",
-					"suspend_state", "proxy_access_state", "last_rated_bucket_at", "effective_at",
-				}, [][]driver.Value{{
-					"11111111-1111-1111-1111-111111111111", int64(100), int64(200),
-					-5.0, true, now, "throttled", "active", "active", now, now,
-				}}, nil
+						"account_uuid", "remaining_included_quota", "remaining_high_speed_quota",
+						"current_balance", "arrears", "arrears_since", "throttle_state",
+						"suspend_state", "proxy_access_state", "last_rated_bucket_at", "effective_at",
+					}, [][]driver.Value{{
+						"11111111-1111-1111-1111-111111111111", int64(100), int64(200),
+						-5.0, true, now, "throttled", "active", "active", now, now,
+					}}, nil
 			case strings.Contains(query, "FROM account_billing_profiles"):
 				return []string{
-					"account_uuid", "package_name", "included_quota_bytes", "high_speed_quota_bytes",
-					"base_price_per_byte", "region_multiplier", "line_multiplier",
-					"peak_multiplier", "offpeak_multiplier", "pricing_rule_version",
-				}, [][]driver.Value{{
-					"11111111-1111-1111-1111-111111111111", "pro", int64(53687091200), int64(32212254720),
-					0.0, 1.0, 1.0, 1.0, 1.0, "pro-v2",
-				}}, nil
+						"account_uuid", "package_name", "included_quota_bytes", "high_speed_quota_bytes",
+						"base_price_per_byte", "region_multiplier", "line_multiplier",
+						"peak_multiplier", "offpeak_multiplier", "pricing_rule_version",
+					}, [][]driver.Value{{
+						"11111111-1111-1111-1111-111111111111", "pro", int64(53687091200), int64(32212254720),
+						0.0, 1.0, 1.0, 1.0, 1.0, "pro-v2",
+					}}, nil
 			default:
 				return nil, nil, nil
 			}

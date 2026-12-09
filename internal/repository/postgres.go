@@ -12,15 +12,16 @@ import (
 )
 
 type Postgres struct {
-	db interface {
+	dualBucket bool
+	db         interface {
 		ExecContext(context.Context, string, ...any) (sql.Result, error)
 		QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 		QueryRowContext(context.Context, string, ...any) *sql.Row
 	}
 }
 
-func NewPostgres(db *sql.DB) *Postgres {
-	return &Postgres{db: db}
+func NewPostgres(db *sql.DB, dualBucket bool) *Postgres {
+	return &Postgres{db: db, dualBucket: dualBucket}
 }
 
 func (p *Postgres) GetCheckpoint(ctx context.Context, nodeID, accountUUID string) (*model.Checkpoint, error) {
@@ -171,21 +172,12 @@ func (p *Postgres) ledgerExists(ctx context.Context, id string) (bool, error) {
 }
 
 func (p *Postgres) GetQuotaState(ctx context.Context, accountUUID string) (*model.QuotaState, error) {
-	// Expire only a recorded manual reset; preserve financial and suspension state.
-	if _, err := p.db.ExecContext(ctx, `UPDATE account_quota_states q SET
- remaining_included_quota=GREATEST(0,p.included_quota_bytes-COALESCE((SELECT SUM(GREATEST(total_bytes,0)) FROM traffic_minute_buckets b WHERE b.account_uuid=q.account_uuid AND b.routing_pool <> 'Pro-EC2-Pool' AND b.rating_status <> 'exempt' AND b.bucket_start >= date_trunc('month',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'),0)),
- remaining_high_speed_quota=GREATEST(0,p.high_speed_quota_bytes-COALESCE((SELECT SUM(GREATEST(total_bytes,0)) FROM traffic_minute_buckets b WHERE b.account_uuid=q.account_uuid AND b.routing_pool = 'Pro-EC2-Pool' AND b.bucket_start >= date_trunc('month',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'),0)),
- period_start=date_trunc('month',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC',
- period_end=(date_trunc('month',now() AT TIME ZONE 'UTC')+interval '1 month') AT TIME ZONE 'UTC',effective_at=now(),updated_at=now()
- FROM account_billing_profiles p WHERE q.account_uuid=$1 AND p.account_uuid=q.account_uuid
- AND q.period_end<=now() AND EXISTS(SELECT 1 FROM audit_logs a WHERE a.action='admin.monthly_usage.reset' AND a.details->>'target_uuid'=$1::text
- AND (CASE WHEN a.action='admin.monthly_usage.reset' THEN (a.details->'after'->>'period_start')::timestamptz END)=q.period_start
- AND (CASE WHEN a.action='admin.monthly_usage.reset' THEN (a.details->'after'->>'period_end')::timestamptz END)=q.period_end)`, accountUUID); err != nil {
+	if _, err := p.db.ExecContext(ctx, "SELECT public.expire_account_monthly_usage_reset($1, $2)", accountUUID, p.dualBucket); err != nil {
 		return nil, err
 	}
 
 	const query = `
-		SELECT account_uuid, remaining_included_quota, remaining_high_speed_quota, current_balance, arrears, arrears_since, throttle_state, suspend_state, COALESCE(NULLIF(trim(proxy_access_state), ''), 'active'), last_rated_bucket_at, effective_at, period_start, period_end
+		SELECT account_uuid, remaining_included_quota, remaining_high_speed_quota, current_balance, arrears, arrears_since, throttle_state, suspend_state, COALESCE(NULLIF(trim(proxy_access_state), ''), 'active'), last_rated_bucket_at, effective_at, period_start, period_end, quota_exhausted_pause, operator_paused
 		FROM account_quota_states
 		WHERE account_uuid = $1`
 	var state model.QuotaState
@@ -202,7 +194,7 @@ func (p *Postgres) GetQuotaState(ctx context.Context, accountUUID string) (*mode
 		&state.SuspendState,
 		&state.ProxyAccessState,
 		&lastRated,
-		&state.EffectiveAt, &periodStart, &periodEnd,
+		&state.EffectiveAt, &periodStart, &periodEnd, &state.QuotaExhaustedPause, &state.OperatorPaused,
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -234,8 +226,8 @@ func (p *Postgres) UpsertQuotaState(ctx context.Context, state model.QuotaState)
 	}
 	const query = `
 		INSERT INTO account_quota_states (
-			account_uuid, remaining_included_quota, remaining_high_speed_quota, current_balance, arrears, arrears_since, throttle_state, suspend_state, proxy_access_state, last_rated_bucket_at, effective_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+			account_uuid, remaining_included_quota, remaining_high_speed_quota, current_balance, arrears, arrears_since, throttle_state, suspend_state, proxy_access_state, last_rated_bucket_at, effective_at, quota_exhausted_pause
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		ON CONFLICT (account_uuid) DO UPDATE SET
 			remaining_included_quota = EXCLUDED.remaining_included_quota,
 			remaining_high_speed_quota = EXCLUDED.remaining_high_speed_quota,
@@ -245,6 +237,7 @@ func (p *Postgres) UpsertQuotaState(ctx context.Context, state model.QuotaState)
 			throttle_state = EXCLUDED.throttle_state,
 			suspend_state = EXCLUDED.suspend_state,
 			proxy_access_state = EXCLUDED.proxy_access_state,
+ quota_exhausted_pause = EXCLUDED.quota_exhausted_pause,
 			last_rated_bucket_at = EXCLUDED.last_rated_bucket_at,
 			effective_at = EXCLUDED.effective_at,
 			updated_at = now()`
@@ -269,6 +262,7 @@ func (p *Postgres) UpsertQuotaState(ctx context.Context, state model.QuotaState)
 		proxyAccessState,
 		lastRated,
 		state.EffectiveAt.UTC(),
+		state.QuotaExhaustedPause,
 	)
 	return err
 }
@@ -276,6 +270,13 @@ func (p *Postgres) UpsertQuotaState(ctx context.Context, state model.QuotaState)
 // ListArrearsAccounts returns every account currently flagged in arrears
 // that has not yet been suspended, for the dunning sweep (SuspendSyncer) to
 // evaluate against the configured grace threshold.
+// SuspendForArrears updates only the dunning gate and rechecks the selected episode.
+func (p *Postgres) SuspendForArrears(ctx context.Context, accountUUID string, arrearsSince time.Time) error {
+	_, err := p.db.ExecContext(ctx, `UPDATE account_quota_states SET suspend_state='suspended', updated_at=now()
+		WHERE account_uuid=$1 AND arrears AND arrears_since=$2 AND suspend_state<>'suspended'`, accountUUID, arrearsSince)
+	return err
+}
+
 func (p *Postgres) ListArrearsAccounts(ctx context.Context) ([]model.QuotaState, error) {
 	const query = `
 		SELECT account_uuid, remaining_included_quota, remaining_high_speed_quota, current_balance, arrears, arrears_since, throttle_state, suspend_state, COALESCE(NULLIF(trim(proxy_access_state), ''), 'active'), last_rated_bucket_at, effective_at
@@ -515,7 +516,7 @@ func (p *Postgres) WithAccountTransaction(ctx context.Context, id string, fn fun
 	if _, err = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", id); err != nil {
 		return err
 	}
-	if err = fn(&Postgres{db: tx}); err != nil {
+	if err = fn(&Postgres{db: tx, dualBucket: p.dualBucket}); err != nil {
 		return err
 	}
 	return tx.Commit()

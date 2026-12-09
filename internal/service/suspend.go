@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"time"
 
+	"billing-service/internal/model"
 	"billing-service/internal/repository"
 )
 
@@ -63,11 +64,20 @@ func (s *SuspendSyncer) sweep(ctx context.Context) {
 		if quota.ArrearsSince == nil || now.Sub(*quota.ArrearsSince) < s.threshold {
 			continue
 		}
-		quota.SuspendState = "suspended"
-		if err := s.repo.UpsertQuotaState(ctx, quota); err != nil {
+		if err := s.suspendAccount(ctx, quota); err != nil {
 			s.log.Error("Failed to suspend account for prolonged arrears", "accountUUID", quota.AccountUUID, "err", err)
 			continue
 		}
 		s.log.Warn("Suspended account for prolonged arrears", "accountUUID", quota.AccountUUID, "arrearsSince", quota.ArrearsSince)
 	}
+}
+
+func (s *SuspendSyncer) suspendAccount(ctx context.Context, quota model.QuotaState) error {
+	if writer, ok := s.repo.(interface {
+		SuspendForArrears(context.Context, string, time.Time) error
+	}); ok {
+		return writer.SuspendForArrears(ctx, quota.AccountUUID, *quota.ArrearsSince)
+	}
+	quota.SuspendState = "suspended"
+	return s.repo.UpsertQuotaState(ctx, quota)
 }
