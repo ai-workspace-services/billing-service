@@ -424,6 +424,19 @@ func (s *Service) processSampleLocked(ctx context.Context, snapshot model.Snapsh
 	}
 	effectivePricing := resolvePricing(profile, s.cfg)
 	routingPool := s.resolveRoutingPool(ctx, storageNodeID, snapshot.RoutingPool)
+	if checkpoint != nil && totalBytes == 0 && routingPool != PoolCustomDedicated &&
+		minuteStart.After(checkpoint.LastSeenAt.UTC().Truncate(time.Minute)) {
+		quota, err := s.repo.GetQuotaState(ctx, sample.UUID)
+		if err != nil {
+			return false, fmt.Errorf("get quota state %s: %w", sample.UUID, err)
+		}
+		if quota != nil && (!effectivePricing.isPaused || quota.ProxyAccessState == "paused") {
+			if err := s.upsertSampleCheckpoint(ctx, storageNodeID, sample, snapshot.CollectedAt, resetEpoch); err != nil {
+				return false, fmt.Errorf("upsert checkpoint %s: %w", sample.UUID, err)
+			}
+			return true, nil
+		}
+	}
 	ratingStatus := "rated"
 	if routingPool == PoolCustomDedicated {
 		ratingStatus = "exempt"

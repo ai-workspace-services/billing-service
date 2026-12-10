@@ -871,3 +871,73 @@ func TestMonthlyResetLateBucketDoesNotConsumeNewAllowance(t *testing.T) {
 		t.Fatal("raw traffic history removed")
 	}
 }
+
+func TestZeroDeltaSteadySampleSkipsBucketAndLedgerWrites(t *testing.T) {
+	repo := newMemoryRepo()
+	id := "11111111-1111-1111-1111-111111111111"
+	repo.quotas[id] = model.QuotaState{
+		AccountUUID:            id,
+		RemainingIncludedQuota: 1000,
+		ProxyAccessState:       "active",
+	}
+	svc := New(baseConfig(), nil, repo)
+
+	// Initial sample establishes checkpoint and writes first bucket + ledger.
+	t1 := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
+	if _, err := svc.IngestSnapshot(context.Background(), model.Snapshot{
+		CollectedAt: t1,
+		NodeID:      "jp-xconnect-01.svc.plus",
+		Env:         "prod",
+		Samples: []model.Sample{
+			{UUID: id, InboundTag: "xhttp", UplinkBytesTotal: 100, DownlinkBytesTotal: 200},
+		},
+	}); err != nil {
+		t.Fatalf("first ingest: %v", err)
+	}
+	if len(repo.buckets) != 1 || len(repo.ledgers) != 1 {
+		t.Fatalf("expected 1 bucket and 1 ledger after initial usage, got buckets=%d ledgers=%d", len(repo.buckets), len(repo.ledgers))
+	}
+
+	// Steady zero-delta sample on next minute must advance checkpoint without adding 0-byte bucket/ledger rows.
+	t2 := t1.Add(time.Minute)
+	res, err := svc.IngestSnapshot(context.Background(), model.Snapshot{
+		CollectedAt: t2,
+		NodeID:      "jp-xconnect-01.svc.plus",
+		Env:         "prod",
+		Samples: []model.Sample{
+			{UUID: id, InboundTag: "xhttp", UplinkBytesTotal: 100, DownlinkBytesTotal: 200},
+		},
+	})
+	if err != nil {
+		t.Fatalf("zero-delta ingest: %v", err)
+	}
+	if res.ProcessedSamples != 1 {
+		t.Fatalf("expected processed sample count 1, got %d", res.ProcessedSamples)
+	}
+	if len(repo.buckets) != 1 || len(repo.ledgers) != 1 {
+		t.Fatalf("zero-delta sample wrote redundant rows: buckets=%d ledgers=%d", len(repo.buckets), len(repo.ledgers))
+	}
+	cp := repo.checkpoints[checkpointKey(composeStorageNodeID("prod", "jp-xconnect-01.svc.plus"), id)]
+	if !cp.LastSeenAt.Equal(t2) {
+		t.Fatalf("expected checkpoint LastSeenAt=%v, got %v", t2, cp.LastSeenAt)
+	}
+
+	// Subsequent positive delta must charge accurately against remaining quota.
+	t3 := t2.Add(time.Minute)
+	if _, err := svc.IngestSnapshot(context.Background(), model.Snapshot{
+		CollectedAt: t3,
+		NodeID:      "jp-xconnect-01.svc.plus",
+		Env:         "prod",
+		Samples: []model.Sample{
+			{UUID: id, InboundTag: "xhttp", UplinkBytesTotal: 150, DownlinkBytesTotal: 250},
+		},
+	}); err != nil {
+		t.Fatalf("subsequent positive ingest: %v", err)
+	}
+	if len(repo.buckets) != 2 || len(repo.ledgers) != 2 {
+		t.Fatalf("expected 2 buckets and 2 ledgers after new usage, got buckets=%d ledgers=%d", len(repo.buckets), len(repo.ledgers))
+	}
+	if got := repo.quotas[id].RemainingIncludedQuota; got != 600 {
+		t.Fatalf("expected remaining quota 600 (1000-300-100), got %d", got)
+	}
+}
